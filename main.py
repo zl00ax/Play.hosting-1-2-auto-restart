@@ -165,13 +165,25 @@ def is_button_text_visible(sb: Any, text: str) -> bool:
 
 
 def has_turnstile_widget(sb: Any) -> bool:
-    """检查当前页是否渲染出了 Cloudflare Turnstile 组件"""
+    """检查当前页（含 Shadow DOM）是否渲染出了 Cloudflare Turnstile 组件"""
     js = """(() => {
         if (document.querySelector('input[name="cf-turnstile-response"]')) return true;
         if (document.querySelector('iframe[src*="challenges.cloudflare.com"]')) return true;
         if (document.querySelector('iframe[title*="Cloudflare"], iframe[title*="challenge"]')) return true;
         if (document.querySelector('.cf-turnstile, [id*="turnstile"], [data-sitekey]')) return true;
-        return false;
+        const walk = (root) => {
+            const all = root.querySelectorAll('*');
+            for (const el of all) {
+                if (el.shadowRoot) {
+                    if (el.shadowRoot.querySelector('iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]')) {
+                        return true;
+                    }
+                    if (walk(el.shadowRoot)) return true;
+                }
+            }
+            return false;
+        };
+        return walk(document);
     })()"""
     return bool(cdp_eval(sb, js, False))
 
@@ -232,7 +244,7 @@ def is_panel_logged_in(sb: Any) -> bool:
 
 
 def find_username_input_selector(sb: Any) -> str:
-    """定位 auth.play.hosting/login 页面的 Username or Email 输入框"""
+    """定位 auth.play.hosting/login 或 panel.play.hosting/auth/login 的用户名/邮箱输入框"""
     js = """(() => {
         document.querySelectorAll('[data-ph-user-input]').forEach(e => e.removeAttribute('data-ph-user-input'));
         const isVis = (el) => {
@@ -476,6 +488,45 @@ def click_button_by_text(
         )
 
 
+def click_login_submit_button(sb: Any) -> bool:
+    """点击真正的 Login / Log in 按钮，排除 Passkey 与 Continue with 按钮"""
+    js = """(() => {
+        document.querySelectorAll('[data-ph-login-btn]').forEach(e => e.removeAttribute('data-ph-login-btn'));
+        const btns = Array.from(document.querySelectorAll('button'));
+        for (const b of btns) {
+            const t = (b.innerText || '').trim().toLowerCase();
+            if (t.includes('passkey') || t.includes('continue with')) continue;
+            if (t === 'login' || t === 'log in' || t === 'sign in') {
+                const r = b.getBoundingClientRect();
+                const st = window.getComputedStyle(b);
+                if (r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none') {
+                    b.scrollIntoView({ block: 'center' });
+                    b.setAttribute('data-ph-login-btn', '1');
+                    return true;
+                }
+            }
+        }
+        return false;
+    })()"""
+    if cdp_eval(sb, js, False):
+        sb.sleep(0.25)
+        try:
+            sb.cdp.click('[data-ph-login-btn="1"]')
+            return True
+        except Exception:
+            pass
+
+    if click_button_by_text(sb, "Login", exclude_text="passkey", require_ready=False):
+        return True
+    if click_button_by_text(sb, "Log in", exclude_text="passkey", require_ready=False):
+        return True
+    try:
+        sb.cdp.click('button[type="submit"]')
+        return True
+    except Exception:
+        return False
+
+
 def get_turnstile_token(sb: Any) -> str:
     token = cdp_eval(
         sb,
@@ -502,44 +553,63 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
             const barW = Math.max(0, window.outerWidth - window.innerWidth);
             const allowGeneric = {json.dumps(allow_generic_box)};
 
-            const sels = [
-                'iframe[src*="challenges.cloudflare.com"]',
-                'iframe[title*="Cloudflare"]',
-                'iframe[title*="challenge"]'
-            ];
-            for (const sel of sels) {{
-                const el = document.querySelector(sel);
-                if (el) {{
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 20 && r.height > 20) {{
-                        return {{ source: sel, winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+            const pack = (source, r) => ({{
+                source, winX, winY, barW, barH,
+                left: r.left, top: r.top, width: r.width, height: r.height
+            }});
+
+            // 1. 优先查普通 DOM + Shadow DOM 中的 Cloudflare Turnstile iframe
+            const findIframe = (root) => {{
+                const sels = [
+                    'iframe[src*="challenges.cloudflare.com"]',
+                    'iframe[title*="Cloudflare"]',
+                    'iframe[title*="challenge"]'
+                ];
+                for (const sel of sels) {{
+                    const el = root.querySelector(sel);
+                    if (el) {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 20 && r.height > 20) return pack(sel, r);
                     }}
                 }}
-            }}
+                const all = root.querySelectorAll('*');
+                for (const el of all) {{
+                    if (el.shadowRoot) {{
+                        const hit = findIframe(el.shadowRoot);
+                        if (hit) return hit;
+                    }}
+                }}
+                return null;
+            }};
+            const iframeHit = findIframe(document);
+            if (iframeHit) return iframeHit;
 
+            // 2. 查标准 Turnstile 容器
             const widgetSels = ['.cf-turnstile', '[id*="turnstile"]', '[data-sitekey]'];
             for (const sel of widgetSels) {{
                 const el = document.querySelector(sel);
                 if (el) {{
                     const r = el.getBoundingClientRect();
                     if (r.width >= 150 && r.height >= 45 && r.height <= 140) {{
-                        return {{ source: sel, winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                        return pack(sel, r);
                     }}
                 }}
             }}
 
+            // 3. 查 cf-turnstile-response 的父容器
             const inp = document.querySelector('input[name="cf-turnstile-response"]');
             if (inp) {{
                 let el = inp.parentElement;
                 while (el && el !== document.body) {{
                     const r = el.getBoundingClientRect();
                     if (r.width >= 150 && r.height >= 45 && r.height <= 140) {{
-                        return {{ source: 'turnstile-parent', winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                        return pack('turnstile-parent', r);
                     }}
                     el = el.parentElement;
                 }}
             }}
 
+            // 4. 兜底：查页面中符合 Turnstile 尺寸的容器（优先空文本 shadow 容器）
             if (allowGeneric) {{
                 const divs = Array.from(document.querySelectorAll('div'));
                 let best = null;
@@ -548,10 +618,10 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
                     if (r.width >= 260 && r.width <= 360 && r.height >= 55 && r.height <= 90 && r.top > 100 && r.top < 750) {{
                         const textLen = (d.innerText || '').trim().length;
                         if (textLen === 0) {{
-                            return {{ source: 'widget-box-shadow', winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                            return pack('widget-box-shadow', r);
                         }}
                         if (!best) {{
-                            best = {{ source: 'widget-box', winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                            best = pack('widget-box', r);
                         }}
                     }}
                 }}
@@ -566,7 +636,9 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
         print("[Auth] 未定位到 Turnstile 容器坐标")
         return False
 
-    abs_x = int(info["winX"] + info["barW"] / 2 + info["left"] + random.uniform(25, 34))
+    # Turnstile 复选框位于左侧约 28~36px 处，若外层容器略宽（>315px）适当内缩偏移
+    extra_pad = max(0.0, (float(info["width"]) - 300.0) / 2.0)
+    abs_x = int(info["winX"] + info["barW"] / 2 + info["left"] + extra_pad + random.uniform(26, 35))
     abs_y = int(info["winY"] + info["barH"] + info["top"] + info["height"] / 2 + random.uniform(-3, 3))
     print(
         f"[Auth] PyAutoGUI 精确点击 ({abs_x}, {abs_y}) "
@@ -609,7 +681,7 @@ def attempt_click_cf(sb: Any, attempt_no: int, allow_generic_box: bool = False) 
 
 def wait_for_login_form_or_bypass_cf(sb: Any, max_wait: int = 85) -> str:
     """
-    等待 panel.play.hosting 过 Cloudflare 盾并跳转至 auth.play.hosting/login 表单（或直接进入面板）
+    等待 panel.play.hosting 过 Cloudflare 盾并跳转至登录表单（或直接进入面板）
     返回值：
     - "login_form": 已加载出账号密码登录表单
     - "logged_in": 已处于登录后的面板页
@@ -625,7 +697,7 @@ def wait_for_login_form_or_bypass_cf(sb: Any, max_wait: int = 85) -> str:
         dismiss_consent_modal(sb)
 
         if is_css_visible(sb, 'input[type="password"]'):
-            print("[Auth] auth.play.hosting 登录表单已加载完成")
+            print("[Auth] 登录表单已加载完成")
             return "login_form"
 
         if is_panel_logged_in(sb):
@@ -647,7 +719,6 @@ def wait_for_login_form_or_bypass_cf(sb: Any, max_wait: int = 85) -> str:
             last_title = title
             last_url = current_url
 
-        # 兼容意外落在官网首页 play.hosting 的情况，点击顶部 Log in 进入面板登录流程
         url_lower = current_url.lower()
         if (
             "play.hosting" in url_lower
@@ -734,6 +805,7 @@ def wait_for_post_login_challenge_and_redirect(sb: Any, max_wait: int = 90) -> s
     返回值：
     - "success": 已成功登录并进入面板
     - "cred_error": 账号密码错误或登录表单报错
+    - "re_fill": 页面重新出现空密码表单（如跳转到了另一套登录页），需重新填写
     - "retry": 超时未完成验证或未跳转
     """
     start_ts = time.time()
@@ -794,7 +866,6 @@ def wait_for_post_login_challenge_and_redirect(sb: Any, max_wait: int = 90) -> s
                     token_seen_ts = time.time()
                     print("[Auth] 二次人机验证 Turnstile 已通过，等待自动跳转面板...")
                 elif time.time() - token_seen_ts > 7:
-                    # 兜底：若页面存在手动继续按钮则补点一次（排除 Back 与 passkey）
                     if (
                         click_button_by_text(sb, "Continue", exclude_text="passkey", require_ready=False)
                         or click_button_by_text(sb, "Verify", exclude_text="passkey", require_ready=False)
@@ -805,7 +876,7 @@ def wait_for_post_login_challenge_and_redirect(sb: Any, max_wait: int = 90) -> s
                 continue
 
             since_challenge = time.time() - challenge_seen_ts
-            if since_challenge >= 4 and clicked_times < 5 and (time.time() - last_click_ts >= 11):
+            if since_challenge >= 5 and clicked_times < 5 and (time.time() - last_click_ts >= 12):
                 clicked_times += 1
                 attempt_click_cf(sb, clicked_times, allow_generic_box=True)
                 last_click_ts = time.time()
@@ -815,8 +886,8 @@ def wait_for_post_login_challenge_and_redirect(sb: Any, max_wait: int = 90) -> s
             sb.sleep(1.5)
             continue
 
-        # 仍在密码表单页：检查是否返回了账号/密码错误提示，或补点一次 Login
-        if pass_visible and (time.time() - start_ts > 5):
+        # 仍在或回到密码表单页
+        if pass_visible and (time.time() - start_ts > 4):
             err_keywords = (
                 "invalid credentials",
                 "incorrect password",
@@ -831,15 +902,16 @@ def wait_for_post_login_challenge_and_redirect(sb: Any, max_wait: int = 90) -> s
                 print(f"[Auth] 登录表单返回错误提示: {snippet}")
                 return "cred_error"
 
+            # 如果密码框为空（说明已跳转到另一套空白登录页），返回 re_fill 重新填写，切勿空提交
+            pass_val = get_input_value(sb, find_password_input_selector(sb))
+            if not pass_val:
+                print("[Auth] 检测到页面重新加载为空白登录表单，准备重新填写账号密码...")
+                return "re_fill"
+
             if not retried_submit and (time.time() - start_ts > 9):
                 retried_submit = True
-                print("[Auth] 仍停留在密码表单页，尝试补点一次 Login 按钮...")
-                if not click_button_by_text(sb, "Login", exclude_text="passkey", require_ready=False):
-                    if not click_button_by_text(sb, "Log in", exclude_text="passkey", require_ready=False):
-                        try:
-                            sb.cdp.click('button[type="submit"]')
-                        except Exception:
-                            pass
+                print("[Auth] 仍停留在已填写的密码表单页，尝试补点一次 Login 按钮...")
+                click_login_submit_button(sb)
 
         sb.sleep(1.5)
 
@@ -851,11 +923,13 @@ def login_play_hosting(sb: Any, email: str, password: str) -> None:
     sb.activate_cdp_mode(LOGIN_URL)
     sb.sleep(4)
 
-    for page_try in range(1, 3):
-        if page_try > 1:
+    need_reopen = False
+    for page_try in range(1, 4):
+        if need_reopen:
             print("[Auth] 重新打开面板入口并重试登录流程...")
             sb.cdp.open(LOGIN_URL)
             sb.sleep(4)
+            need_reopen = False
 
         stage = wait_for_login_form_or_bypass_cf(sb, max_wait=85)
         if stage == "logged_in":
@@ -882,12 +956,7 @@ def login_play_hosting(sb: Any, email: str, password: str) -> None:
         if get_input_value(sb, pass_sel) != password:
             fill_input_verified(sb, pass_sel, password, "密码")
 
-        clicked_login = (
-            click_button_by_text(sb, "Login", exclude_text="passkey", require_ready=False)
-            or click_button_by_text(sb, "Log in", exclude_text="passkey", require_ready=False)
-        )
-        if not clicked_login:
-            sb.cdp.click('button[type="submit"]')
+        click_login_submit_button(sb)
         print("[Auth] 已点击 Login，等待进入人机验证或跳转面板...")
 
         result = wait_for_post_login_challenge_and_redirect(sb, max_wait=90)
@@ -895,9 +964,14 @@ def login_play_hosting(sb: Any, email: str, password: str) -> None:
             return
         if result == "cred_error":
             raise RuntimeError("登录失败：账号或密码错误（或触发频率限制）")
+        if result == "re_fill":
+            # 直接在当前新表单页重新填写，无需重新打开入口
+            need_reopen = False
+            continue
 
-        if page_try == 1:
-            print("[Auth] 本次登录验证超时或未跳转，重新打开入口重试一次...")
+        if page_try < 3:
+            print("[Auth] 本次登录验证超时或未跳转，重新打开入口重试...")
+            need_reopen = True
             continue
 
     raise RuntimeError("登录超时或失败（可能账号密码错误、二次人机验证 Turnstile 未通过或回调超时）")
