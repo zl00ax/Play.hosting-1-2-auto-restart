@@ -14,7 +14,7 @@ from seleniumbase import SB
 from proxy_manager import SingBoxProxy
 from telegram_notify import escape_html, send_telegram_report, send_telegram_text
 
-LOGIN_URL = "https://panel.play.hosting/auth/login"
+LOGIN_URL = "https://panel.play.hosting"
 SCREENSHOT_DIR = "screenshots"
 BASE_PROXY_PORT = 10808
 MAX_ACCOUNT_RETRIES = 2
@@ -165,14 +165,154 @@ def is_button_text_visible(sb: Any, text: str) -> bool:
 
 
 def has_turnstile_widget(sb: Any) -> bool:
-    """检查登录页是否真正加载出了 Cloudflare Turnstile 组件"""
+    """检查当前页是否渲染出了 Cloudflare Turnstile 组件"""
     js = """(() => {
         if (document.querySelector('input[name="cf-turnstile-response"]')) return true;
         if (document.querySelector('iframe[src*="challenges.cloudflare.com"]')) return true;
-        if (document.querySelector('.cf-turnstile')) return true;
+        if (document.querySelector('iframe[title*="Cloudflare"], iframe[title*="challenge"]')) return true;
+        if (document.querySelector('.cf-turnstile, [id*="turnstile"], [data-sitekey]')) return true;
         return false;
     })()"""
     return bool(cdp_eval(sb, js, False))
+
+
+def is_cf_challenge_page(sb: Any) -> bool:
+    """判断当前是否处于 Cloudflare 全屏安全验证盾或人机验证页"""
+    try:
+        title = (sb.cdp.get_title() or "").lower()
+    except Exception:
+        title = ""
+    body_lower = get_body_text(sb).lower()
+    keywords = (
+        "just a moment",
+        "performing security verification",
+        "security verification",
+        "attention required",
+        "verify you are human",
+        "verify you're human",
+        "checking your browser",
+        "请稍候",
+        "正在进行安全验证",
+        "请验证您是真人",
+    )
+    return any(kw in title or kw in body_lower for kw in keywords)
+
+
+def is_panel_logged_in(sb: Any) -> bool:
+    """精准判断是否已经登录并进入 panel.play.hosting 面板（排除过盾页与 auth 回调页）"""
+    try:
+        cur_url = (sb.cdp.get_current_url() or "").lower()
+    except Exception:
+        cur_url = ""
+
+    if "panel.play.hosting" not in cur_url:
+        return False
+    if "/auth/" in cur_url or "/login" in cur_url:
+        return False
+    if is_cf_challenge_page(sb):
+        return False
+
+    if "/server/" in cur_url:
+        return True
+    if is_css_visible(sb, 'a[href*="/server/"]'):
+        return True
+
+    body_text = get_body_text(sb)
+    panel_keywords = (
+        "Connect with",
+        "Server in limbo",
+        "Restoring server",
+        "Currently managing",
+        "Your server",
+        "Quick settings",
+        "Create server",
+        "Console",
+    )
+    return any(k in body_text for k in panel_keywords)
+
+
+def find_username_input_selector(sb: Any) -> str:
+    """定位 auth.play.hosting/login 页面的 Username or Email 输入框"""
+    js = """(() => {
+        document.querySelectorAll('[data-ph-user-input]').forEach(e => e.removeAttribute('data-ph-user-input'));
+        const isVis = (el) => {
+            if (!el || el.disabled || el.readOnly) return false;
+            const r = el.getBoundingClientRect();
+            const st = window.getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+        };
+        const passEl = Array.from(document.querySelectorAll('input[type="password"]')).find(isVis);
+        const root = (passEl && passEl.closest('form')) || document;
+
+        const prioritySelectors = [
+            'input[name="username"]',
+            'input[name="email"]',
+            'input[name="identifier"]',
+            'input[name="login"]',
+            'input[autocomplete="username"]',
+            'input[autocomplete="email"]',
+            'input[type="email"]'
+        ];
+        for (const sel of prioritySelectors) {
+            const el = Array.from(root.querySelectorAll(sel)).find(isVis);
+            if (el) {
+                el.setAttribute('data-ph-user-input', '1');
+                return true;
+            }
+        }
+
+        const labels = Array.from(root.querySelectorAll('label'));
+        for (const lb of labels) {
+            const txt = (lb.innerText || '').trim().toLowerCase();
+            if (txt.includes('username') || txt.includes('email')) {
+                const forId = lb.getAttribute('for');
+                let target = forId ? document.getElementById(forId) : null;
+                if (!target) {
+                    target = lb.querySelector('input') || (lb.parentElement && lb.parentElement.querySelector('input'));
+                }
+                if (target && isVis(target) && (target.type || 'text').toLowerCase() !== 'password') {
+                    target.setAttribute('data-ph-user-input', '1');
+                    return true;
+                }
+            }
+        }
+
+        const inputs = Array.from(root.querySelectorAll('input')).filter(el => {
+            if (!isVis(el)) return false;
+            const t = (el.getAttribute('type') || 'text').toLowerCase();
+            const n = (el.getAttribute('name') || '').toLowerCase();
+            if (n.includes('turnstile') || n.includes('csrf') || n.includes('token')) return false;
+            return t === 'text' || t === 'email' || t === '';
+        });
+        if (inputs.length > 0) {
+            inputs[0].setAttribute('data-ph-user-input', '1');
+            return true;
+        }
+        return false;
+    })()"""
+    if cdp_eval(sb, js, False):
+        return '[data-ph-user-input="1"]'
+    return 'input[type="email"], input[name="email"], input[name="username"], input[type="text"]'
+
+
+def find_password_input_selector(sb: Any) -> str:
+    """定位可见的 Password 输入框"""
+    js = """(() => {
+        document.querySelectorAll('[data-ph-pass-input]').forEach(e => e.removeAttribute('data-ph-pass-input'));
+        const els = Array.from(document.querySelectorAll('input[type="password"]'));
+        for (const el of els) {
+            const r = el.getBoundingClientRect();
+            const st = window.getComputedStyle(el);
+            if (r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none') {
+                el.setAttribute('data-ph-pass-input', '1');
+                return true;
+            }
+        }
+        return false;
+    })()"""
+    if cdp_eval(sb, js, False):
+        return '[data-ph-pass-input="1"]'
+    return 'input[type="password"]'
 
 
 def get_top_status_badge(sb: Any) -> str:
@@ -377,6 +517,17 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
                 }}
             }}
 
+            const widgetSels = ['.cf-turnstile', '[id*="turnstile"]', '[data-sitekey]'];
+            for (const sel of widgetSels) {{
+                const el = document.querySelector(sel);
+                if (el) {{
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 150 && r.height >= 45 && r.height <= 140) {{
+                        return {{ source: sel, winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                    }}
+                }}
+            }}
+
             const inp = document.querySelector('input[name="cf-turnstile-response"]');
             if (inp) {{
                 let el = inp.parentElement;
@@ -391,12 +542,20 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
 
             if (allowGeneric) {{
                 const divs = Array.from(document.querySelectorAll('div'));
+                let best = null;
                 for (const d of divs) {{
                     const r = d.getBoundingClientRect();
-                    if (r.width >= 260 && r.width <= 360 && r.height >= 55 && r.height <= 90 && r.top > 120 && r.top < 600) {{
-                        return {{ source: 'widget-box', winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                    if (r.width >= 260 && r.width <= 360 && r.height >= 55 && r.height <= 90 && r.top > 100 && r.top < 750) {{
+                        const textLen = (d.innerText || '').trim().length;
+                        if (textLen === 0) {{
+                            return {{ source: 'widget-box-shadow', winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                        }}
+                        if (!best) {{
+                            best = {{ source: 'widget-box', winX, winY, barW, barH, left: r.left, top: r.top, width: r.width, height: r.height }};
+                        }}
                     }}
                 }}
+                if (best) return best;
             }}
             return null;
         }})()""",
@@ -448,56 +607,79 @@ def attempt_click_cf(sb: Any, attempt_no: int, allow_generic_box: bool = False) 
         print(f"[Auth] 精确坐标点击异常: {e}")
 
 
-def wait_for_login_form_or_bypass_cf(sb: Any, max_wait: int = 80) -> None:
-    print("[Auth] 等待登录表单加载（纯 CDP 模式自动过 Cloudflare 全屏盾）...")
+def wait_for_login_form_or_bypass_cf(sb: Any, max_wait: int = 85) -> str:
+    """
+    等待 panel.play.hosting 过 Cloudflare 盾并跳转至 auth.play.hosting/login 表单（或直接进入面板）
+    返回值：
+    - "login_form": 已加载出账号密码登录表单
+    - "logged_in": 已处于登录后的面板页
+    """
+    print("[Auth] 等待登录表单加载（自动通过 panel.play.hosting Cloudflare 安全验证）...")
     start_ts = time.time()
     last_title = ""
+    last_url = ""
     clicked_times = 0
     last_click_ts = 0.0
 
     while time.time() - start_ts < max_wait:
-        if is_css_visible(sb, 'input[type="password"]'):
-            print("[Auth] 登录表单已加载完成")
-            return
+        dismiss_consent_modal(sb)
 
-        current_url = ""
+        if is_css_visible(sb, 'input[type="password"]'):
+            print("[Auth] auth.play.hosting 登录表单已加载完成")
+            return "login_form"
+
+        if is_panel_logged_in(sb):
+            print("[Auth] 页面已直接跳转至服务器面板")
+            return "logged_in"
+
         try:
             current_url = sb.cdp.get_current_url() or ""
         except Exception:
-            pass
-
-        if "/server/" in current_url:
-            print("[Auth] 页面已直接跳转至服务器面板")
-            return
+            current_url = ""
 
         try:
             title = sb.cdp.get_title() or ""
         except Exception:
             title = ""
 
-        if title != last_title:
+        if title != last_title or current_url != last_url:
             print(f"[Auth] 当前页面标题: {title!r} | URL: {current_url}")
             last_title = title
+            last_url = current_url
+
+        # 兼容意外落在官网首页 play.hosting 的情况，点击顶部 Log in 进入面板登录流程
+        url_lower = current_url.lower()
+        if (
+            "play.hosting" in url_lower
+            and "panel.play.hosting" not in url_lower
+            and "auth.play.hosting" not in url_lower
+        ):
+            if is_button_text_visible(sb, "Log in"):
+                print("[Auth] 当前位于官网首页，尝试点击 Log in 跳转登录流程...")
+                cdp_eval(
+                    sb,
+                    """(() => {
+                        const els = Array.from(document.querySelectorAll('a, button'));
+                        for (const el of els) {
+                            const t = (el.innerText || '').trim().toLowerCase();
+                            if (t === 'log in' || t === 'login') {
+                                el.click();
+                                return true;
+                            }
+                        }
+                        return false;
+                    })()""",
+                    False,
+                )
+                sb.sleep(3)
+                continue
 
         elapsed = time.time() - start_ts
-        lower_title = title.lower()
-        body_lower = get_body_text(sb).lower()
-        is_cf_shield = any(
-            kw in lower_title or kw in body_lower
-            for kw in (
-                "just a moment",
-                "performing security verification",
-                "attention required",
-                "verify you are human",
-                "请稍候",
-            )
-        )
-
         if (
-            is_cf_shield
-            and clicked_times < 4
-            and elapsed > 5
-            and (time.time() - last_click_ts >= 13)
+            is_cf_challenge_page(sb)
+            and clicked_times < 5
+            and elapsed > 4
+            and (time.time() - last_click_ts >= 12)
         ):
             clicked_times += 1
             attempt_click_cf(sb, clicked_times, allow_generic_box=True)
@@ -509,18 +691,13 @@ def wait_for_login_form_or_bypass_cf(sb: Any, max_wait: int = 80) -> None:
 
     snippet = re.sub(r"\s+", " ", get_body_text(sb).strip())[:200]
     raise RuntimeError(
-        f"等待登录表单超时({max_wait}s) | Title: {last_title!r} | 页面文本: {snippet}"
+        f"等待登录表单超时({max_wait}s) | Title: {last_title!r} | URL: {last_url} | 页面文本: {snippet}"
     )
 
 
 def wait_and_solve_login_turnstile(sb: Any, max_wait: int = 55) -> str:
-    """
-    返回值：
-    - "passed": 已拿到有效 Turnstile Token
-    - "missing": 超过 16s 页面仍未渲染出 Turnstile 组件（需刷新页面）
-    - "timeout": 验证框存在但超时未通过
-    """
-    print("[Auth] 等待登录页 Cloudflare Turnstile 验证...")
+    """兼容登录表单页直接内嵌 Turnstile 的场景"""
+    print("[Auth] 检测到登录表单页内嵌 Cloudflare Turnstile，等待验证...")
     start_ts = time.time()
     clicked_times = 0
     last_click_ts = 0.0
@@ -530,20 +707,14 @@ def wait_and_solve_login_turnstile(sb: Any, max_wait: int = 55) -> str:
 
         token = get_turnstile_token(sb)
         if len(token) > 10:
-            print("[Auth] 登录页 Turnstile 验证已通过")
+            print("[Auth] 登录表单页 Turnstile 验证已通过")
             return "passed"
 
         elapsed = time.time() - start_ts
-        widget_present = has_turnstile_widget(sb)
+        if not has_turnstile_widget(sb):
+            return "missing"
 
-        if not widget_present:
-            if elapsed >= 16:
-                print("[Auth] 16 秒内未检测到 Turnstile 验证框渲染，判定组件加载异常")
-                return "missing"
-            sb.sleep(2)
-            continue
-
-        if elapsed > 6 and clicked_times < 3 and (time.time() - last_click_ts >= 12):
+        if elapsed > 5 and clicked_times < 3 and (time.time() - last_click_ts >= 12):
             clicked_times += 1
             attempt_click_cf(sb, clicked_times, allow_generic_box=False)
             last_click_ts = time.time()
@@ -552,65 +723,184 @@ def wait_and_solve_login_turnstile(sb: Any, max_wait: int = 55) -> str:
 
         sb.sleep(2)
 
-    print("[Auth] 登录页 Turnstile 等待超时")
+    print("[Auth] 登录表单页 Turnstile 等待超时")
     return "timeout"
 
 
+def wait_for_post_login_challenge_and_redirect(sb: Any, max_wait: int = 90) -> str:
+    """
+    点击 Login 后，处理 auth.play.hosting/login 的二次人机验证（Verify you're human）
+    并等待自动跳转至 panel.play.hosting。
+    返回值：
+    - "success": 已成功登录并进入面板
+    - "cred_error": 账号密码错误或登录表单报错
+    - "retry": 超时未完成验证或未跳转
+    """
+    start_ts = time.time()
+    challenge_seen_ts: Optional[float] = None
+    token_seen_ts: Optional[float] = None
+    clicked_times = 0
+    last_click_ts = 0.0
+    panel_cf_clicks = 0
+    last_panel_cf_ts = 0.0
+    retried_submit = False
+
+    while time.time() - start_ts < max_wait:
+        dismiss_consent_modal(sb)
+
+        if is_panel_logged_in(sb):
+            cur_url = sb.cdp.get_current_url() or ""
+            print(f"[Auth] 登录成功，当前面板页面: {cur_url}")
+            sb.sleep(random.uniform(2.0, 3.5))
+            return "success"
+
+        try:
+            cur_url = (sb.cdp.get_current_url() or "").lower()
+        except Exception:
+            cur_url = ""
+
+        # 跳回 panel.play.hosting 后若再次遇到 Cloudflare 安全验证盾，继续自动过盾
+        if "panel.play.hosting" in cur_url and is_cf_challenge_page(sb):
+            if panel_cf_clicks < 4 and (time.time() - last_panel_cf_ts >= 12):
+                panel_cf_clicks += 1
+                print(f"[Auth] 跳回面板后触发 Cloudflare 盾，第 {panel_cf_clicks} 次尝试过盾...")
+                attempt_click_cf(sb, panel_cf_clicks, allow_generic_box=True)
+                last_panel_cf_ts = time.time()
+                sb.sleep(5)
+                continue
+            sb.sleep(2)
+            continue
+
+        pass_visible = is_css_visible(sb, 'input[type="password"]')
+        body_lower = get_body_text(sb).lower()
+
+        # 检测是否进入 "Verify you're human" 二次 Turnstile 验证步骤
+        in_verify_step = (not pass_visible) and (
+            "verify you're human" in body_lower
+            or "verify you are human" in body_lower
+            or "complete the challenge" in body_lower
+            or "请验证您是真人" in body_lower
+            or has_turnstile_widget(sb)
+        )
+
+        if in_verify_step:
+            if challenge_seen_ts is None:
+                challenge_seen_ts = time.time()
+                print("[Auth] 已进入二次人机验证页面 (Verify you're human)，等待 Cloudflare Turnstile...")
+
+            token = get_turnstile_token(sb)
+            if len(token) > 10:
+                if token_seen_ts is None:
+                    token_seen_ts = time.time()
+                    print("[Auth] 二次人机验证 Turnstile 已通过，等待自动跳转面板...")
+                elif time.time() - token_seen_ts > 7:
+                    # 兜底：若页面存在手动继续按钮则补点一次（排除 Back 与 passkey）
+                    if (
+                        click_button_by_text(sb, "Continue", exclude_text="passkey", require_ready=False)
+                        or click_button_by_text(sb, "Verify", exclude_text="passkey", require_ready=False)
+                    ):
+                        print("[Auth] 已补点继续验证按钮")
+                        token_seen_ts = time.time()
+                sb.sleep(1.5)
+                continue
+
+            since_challenge = time.time() - challenge_seen_ts
+            if since_challenge >= 4 and clicked_times < 5 and (time.time() - last_click_ts >= 11):
+                clicked_times += 1
+                attempt_click_cf(sb, clicked_times, allow_generic_box=True)
+                last_click_ts = time.time()
+                sb.sleep(5)
+                continue
+
+            sb.sleep(1.5)
+            continue
+
+        # 仍在密码表单页：检查是否返回了账号/密码错误提示，或补点一次 Login
+        if pass_visible and (time.time() - start_ts > 5):
+            err_keywords = (
+                "invalid credentials",
+                "incorrect password",
+                "wrong password",
+                "invalid email",
+                "invalid username",
+                "account not found",
+                "too many",
+            )
+            if any(kw in body_lower for kw in err_keywords):
+                snippet = re.sub(r"\s+", " ", get_body_text(sb).strip())[:180]
+                print(f"[Auth] 登录表单返回错误提示: {snippet}")
+                return "cred_error"
+
+            if not retried_submit and (time.time() - start_ts > 9):
+                retried_submit = True
+                print("[Auth] 仍停留在密码表单页，尝试补点一次 Login 按钮...")
+                if not click_button_by_text(sb, "Login", exclude_text="passkey", require_ready=False):
+                    if not click_button_by_text(sb, "Log in", exclude_text="passkey", require_ready=False):
+                        try:
+                            sb.cdp.click('button[type="submit"]')
+                        except Exception:
+                            pass
+
+        sb.sleep(1.5)
+
+    return "retry"
+
+
 def login_play_hosting(sb: Any, email: str, password: str) -> None:
-    print(f"[Auth] 正在以纯 CDP 模式打开登录页: {LOGIN_URL}")
+    print(f"[Auth] 正在以纯 CDP 模式打开面板入口: {LOGIN_URL}")
     sb.activate_cdp_mode(LOGIN_URL)
     sb.sleep(4)
 
-    email_sel = 'input[type="email"], input[name="email"], input[autocomplete="email"]'
-    pass_sel = 'input[type="password"]'
-
-    # 若遇 Turnstile 组件未加载出来，自动刷新登录页重试 1 次
     for page_try in range(1, 3):
         if page_try > 1:
-            print("[Auth] 刷新登录页重新加载 Turnstile 组件...")
+            print("[Auth] 重新打开面板入口并重试登录流程...")
             sb.cdp.open(LOGIN_URL)
             sb.sleep(4)
 
-        wait_for_login_form_or_bypass_cf(sb, max_wait=80)
-        if "/auth/login" not in (sb.cdp.get_current_url() or ""):
+        stage = wait_for_login_form_or_bypass_cf(sb, max_wait=85)
+        if stage == "logged_in":
             return
 
-        sb.sleep(2.0)
+        sb.sleep(1.5)
         dismiss_consent_modal(sb)
 
-        fill_input_verified(sb, email_sel, email, "邮箱")
+        user_sel = find_username_input_selector(sb)
+        pass_sel = find_password_input_selector(sb)
+
+        fill_input_verified(sb, user_sel, email, "用户名/邮箱")
         sb.sleep(random.uniform(0.3, 0.7))
         fill_input_verified(sb, pass_sel, password, "密码")
         sb.sleep(random.uniform(0.5, 1.0))
 
-        ts_status = wait_and_solve_login_turnstile(sb, max_wait=55)
-        if ts_status == "missing" and page_try == 1:
-            continue
+        # 兼容：如果表单页本身已直接渲染了 Turnstile，则先在提交前过盾
+        if has_turnstile_widget(sb):
+            wait_and_solve_login_turnstile(sb, max_wait=45)
 
         dismiss_consent_modal(sb)
-        if get_input_value(sb, email_sel) != email:
-            fill_input_verified(sb, email_sel, email, "邮箱")
+        if get_input_value(sb, user_sel) != email:
+            fill_input_verified(sb, user_sel, email, "用户名/邮箱")
         if get_input_value(sb, pass_sel) != password:
             fill_input_verified(sb, pass_sel, password, "密码")
 
-        if not click_button_by_text(sb, "Log in", require_ready=False):
+        clicked_login = (
+            click_button_by_text(sb, "Login", exclude_text="passkey", require_ready=False)
+            or click_button_by_text(sb, "Log in", exclude_text="passkey", require_ready=False)
+        )
+        if not clicked_login:
             sb.cdp.click('button[type="submit"]')
-        print("[Auth] 已点击 Log in，等待登录跳转...")
+        print("[Auth] 已点击 Login，等待进入人机验证或跳转面板...")
 
-        deadline = time.time() + 35
-        while time.time() < deadline:
-            cur_url = sb.cdp.get_current_url() or ""
-            if "/auth/login" not in cur_url:
-                print(f"[Auth] 登录成功，当前页面: {cur_url}")
-                sb.sleep(random.uniform(2.0, 3.5))
-                return
-            sb.sleep(1.5)
+        result = wait_for_post_login_challenge_and_redirect(sb, max_wait=90)
+        if result == "success":
+            return
+        if result == "cred_error":
+            raise RuntimeError("登录失败：账号或密码错误（或触发频率限制）")
 
         if page_try == 1:
-            print("[Auth] 本次提交未跳转，刷新登录页重试一次...")
+            print("[Auth] 本次登录验证超时或未跳转，重新打开入口重试一次...")
             continue
 
-    raise RuntimeError("登录超时或失败（可能账号密码错误、Turnstile 未加载或验证未通过）")
+    raise RuntimeError("登录超时或失败（可能账号密码错误、二次人机验证 Turnstile 未通过或回调超时）")
 
 
 def open_server_page(sb: Any, server_id: str) -> str:
