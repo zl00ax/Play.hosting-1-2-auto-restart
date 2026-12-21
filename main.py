@@ -532,7 +532,20 @@ def get_turnstile_token(sb: Any) -> str:
         sb,
         """(() => {
             const el = document.querySelector('input[name="cf-turnstile-response"]');
-            return el ? el.value : '';
+            if (el && el.value) return el.value;
+            const walk = (root) => {
+                const all = root.querySelectorAll('*');
+                for (const node of all) {
+                    if (node.shadowRoot) {
+                        const inp = node.shadowRoot.querySelector('input[name="cf-turnstile-response"]');
+                        if (inp && inp.value) return inp.value;
+                        const sub = walk(node.shadowRoot);
+                        if (sub) return sub;
+                    }
+                }
+                return '';
+            };
+            return walk(document);
         })()""",
         "",
     )
@@ -553,12 +566,48 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
             const barW = Math.max(0, window.outerWidth - window.innerWidth);
             const allowGeneric = {json.dumps(allow_generic_box)};
 
-            const pack = (source, r) => ({{
-                source, winX, winY, barW, barH,
-                left: r.left, top: r.top, width: r.width, height: r.height
+            const isCenteredStyle = (el) => {{
+                if (!el || el === document.body) return false;
+                const st = window.getComputedStyle(el);
+                const disp = st.display || '';
+                if (st.textAlign === 'center' || st.textAlign === '-webkit-center') return true;
+                if (disp.includes('flex') || disp.includes('grid')) {{
+                    if ((st.justifyContent || '').includes('center') || (st.justifyItems || '').includes('center')) {{
+                        return true;
+                    }}
+                    if ((st.flexDirection || '').startsWith('column') && (st.alignItems || '').includes('center')) {{
+                        return true;
+                    }}
+                }}
+                return false;
+            }};
+
+            const findExactInnerBox = (container) => {{
+                if (!container) return null;
+                const children = container.querySelectorAll('div, span, iframe');
+                for (const child of children) {{
+                    const cr = child.getBoundingClientRect();
+                    if (cr.width >= 250 && cr.width <= 340 && cr.height >= 50 && cr.height <= 85) {{
+                        return child;
+                    }}
+                }}
+                return null;
+            }};
+
+            const pack = (source, el, r) => ({{
+                source,
+                winX,
+                winY,
+                barW,
+                barH,
+                left: r.left,
+                top: r.top,
+                width: r.width,
+                height: r.height,
+                centered: isCenteredStyle(el)
             }});
 
-            // 1. 优先查普通 DOM + Shadow DOM 中的 Cloudflare Turnstile iframe
+            // 1. 优先查普通 DOM + 开放 Shadow DOM 中的 Cloudflare Turnstile iframe
             const findIframe = (root) => {{
                 const sels = [
                     'iframe[src*="challenges.cloudflare.com"]',
@@ -569,7 +618,7 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
                     const el = root.querySelector(sel);
                     if (el) {{
                         const r = el.getBoundingClientRect();
-                        if (r.width > 20 && r.height > 20) return pack(sel, r);
+                        if (r.width > 20 && r.height > 20) return pack(sel, el, r);
                     }}
                 }}
                 const all = root.querySelectorAll('*');
@@ -584,26 +633,34 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
             const iframeHit = findIframe(document);
             if (iframeHit) return iframeHit;
 
-            // 2. 查标准 Turnstile 容器
+            // 2. 查标准 Turnstile 容器（若内部存在 ~300x65 子容器则优先取精确子容器）
             const widgetSels = ['.cf-turnstile', '[id*="turnstile"]', '[data-sitekey]'];
             for (const sel of widgetSels) {{
                 const el = document.querySelector(sel);
                 if (el) {{
+                    const inner = findExactInnerBox(el);
+                    if (inner) {{
+                        return pack(sel + '>inner', inner, inner.getBoundingClientRect());
+                    }}
                     const r = el.getBoundingClientRect();
                     if (r.width >= 150 && r.height >= 45 && r.height <= 140) {{
-                        return pack(sel, r);
+                        return pack(sel, el, r);
                     }}
                 }}
             }}
 
-            // 3. 查 cf-turnstile-response 的父容器
+            // 3. 查 cf-turnstile-response 的父容器（同样优先检查精确尺寸的兄弟/子节点）
             const inp = document.querySelector('input[name="cf-turnstile-response"]');
             if (inp) {{
                 let el = inp.parentElement;
                 while (el && el !== document.body) {{
+                    const inner = findExactInnerBox(el);
+                    if (inner) {{
+                        return pack('turnstile-inner', inner, inner.getBoundingClientRect());
+                    }}
                     const r = el.getBoundingClientRect();
                     if (r.width >= 150 && r.height >= 45 && r.height <= 140) {{
-                        return pack('turnstile-parent', r);
+                        return pack('turnstile-parent', el, r);
                     }}
                     el = el.parentElement;
                 }}
@@ -618,10 +675,10 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
                     if (r.width >= 260 && r.width <= 360 && r.height >= 55 && r.height <= 90 && r.top > 100 && r.top < 750) {{
                         const textLen = (d.innerText || '').trim().length;
                         if (textLen === 0) {{
-                            return pack('widget-box-shadow', r);
+                            return pack('widget-box-shadow', d, r);
                         }}
                         if (!best) {{
-                            best = pack('widget-box', r);
+                            best = pack('widget-box', d, r);
                         }}
                     }}
                 }}
@@ -636,14 +693,22 @@ def click_turnstile_by_pyautogui(sb: Any, allow_generic_box: bool = False) -> bo
         print("[Auth] 未定位到 Turnstile 容器坐标")
         return False
 
-    # Turnstile 复选框位于左侧约 28~36px 处，若外层容器略宽（>315px）适当内缩偏移
-    extra_pad = max(0.0, (float(info["width"]) - 300.0) / 2.0)
+    # Turnstile 复选框位于组件左侧约 26~35px 处：
+    # 仅当外层容器明确设置了居中样式且属于中等宽度卡片（315px < width <= 500px）时才计算居中偏移；
+    # 全屏盾超宽块级父容器（如 896px）或默认左对齐容器内，组件均靠左渲染，不应偏移。
+    box_w = float(info["width"])
+    is_centered = bool(info.get("centered", False))
+    if is_centered and 315.0 < box_w <= 500.0:
+        extra_pad = (box_w - 300.0) / 2.0
+    else:
+        extra_pad = 0.0
+
     abs_x = int(info["winX"] + info["barW"] / 2 + info["left"] + extra_pad + random.uniform(26, 35))
     abs_y = int(info["winY"] + info["barH"] + info["top"] + info["height"] / 2 + random.uniform(-3, 3))
     print(
         f"[Auth] PyAutoGUI 精确点击 ({abs_x}, {abs_y}) "
-        f"[来源={info['source']}, win=({info['winX']},{info['winY']}), barH={info['barH']}, "
-        f"box=({int(info['left'])},{int(info['top'])},{int(info['width'])}x{int(info['height'])})]"
+        f"[来源={info['source']}, centered={is_centered}, win=({info['winX']},{info['winY']}), "
+        f"barH={info['barH']}, box=({int(info['left'])},{int(info['top'])},{int(box_w)}x{int(info['height'])})]"
     )
 
     pyautogui.moveTo(
